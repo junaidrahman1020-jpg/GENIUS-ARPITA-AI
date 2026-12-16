@@ -1,0 +1,91 @@
+rules_version = '2';
+// REPLACE junaidrahman1020@gmail.com BELOW with the owner Gmail (lowercase) before publishing.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null && request.auth.token.email_verified == true; }
+    function isOwner() { return signedIn() && request.auth.token.email.lower() == 'junaidrahman1020@gmail.com'; }
+    function me(uid) { return signedIn() && request.auth.uid == uid; }
+    function userDoc() { return get(/databases/$(database)/documents/users/$(request.auth.uid)).data; }
+    function memberActive() { return userDoc().membership != null && userDoc().membership.expiresAt > request.time; }
+    function trialActive() {
+      let p = /databases/$(database)/documents/trials/$(request.auth.token.email);
+      return exists(p) && get(p).data.startedAt + duration.value(get(p).data.minutes, 'm') > request.time;
+    }
+    function hasAccess() { return isOwner() || (signedIn() && exists(/databases/$(database)/documents/users/$(request.auth.uid)) && userDoc().disabled == false && (memberActive() || trialActive())); }
+    function cfgPath() { return /databases/$(database)/documents/config/app; }
+
+    // Probe doc: only the owner may read it. The app uses this to decide Admin vs User dashboard.
+    // AI key: only the owner can write it; it is readable only while access is active (trial / membership / owner).
+    match /keys/ai { allow read: if hasAccess(); allow write: if isOwner(); }
+
+    match /meta/owner { allow read: if isOwner(); allow write: if false; }
+
+    match /config/app { allow read: if signedIn(); allow write: if isOwner(); }
+
+    match /users/{uid} {
+      allow read: if me(uid) || isOwner();
+      allow create: if me(uid)
+        && request.resource.data.keys().hasOnly(['email','name','photo','role','createdAt','lastSeen','membership','disabled'])
+        && request.resource.data.email == request.auth.token.email
+        && request.resource.data.role == (isOwner() ? 'owner' : 'user')
+        && request.resource.data.membership == null
+        && request.resource.data.disabled == false
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.lastSeen == request.time;
+      allow update: if isOwner()
+        || (me(uid) && resource.data.disabled == false
+            && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['lastSeen','name','photo']));
+      allow delete: if isOwner();
+
+      match /memory/{id} {
+        allow read, delete: if me(uid);
+        allow create: if me(uid)
+          && request.resource.data.keys().hasOnly(['text','createdAt'])
+          && request.resource.data.text is string
+          && request.resource.data.text.size() > 0 && request.resource.data.text.size() <= 500
+          && request.resource.data.createdAt == request.time;
+      }
+      match /usage/{id} {
+        allow read: if me(uid) || isOwner();
+        allow create, update: if me(uid)
+          && request.resource.data.keys().hasOnly(['count','day'])
+          && request.resource.data.count is int && request.resource.data.count >= 0;
+      }
+      match /history/{id} {
+        allow read: if me(uid);
+        allow create: if me(uid)
+          && request.resource.data.keys().hasOnly(['prompt','reply','agent','tool','at'])
+          && request.resource.data.at == request.time;
+      }
+    }
+
+    // Trial: one doc per email, created once with the SERVER time, never editable by the user.
+    match /trials/{email} {
+      allow read: if signedIn() && (request.auth.token.email == email || isOwner());
+      allow create: if signedIn() && request.auth.token.email == email
+        && request.resource.data.keys().hasOnly(['startedAt','minutes'])
+        && request.resource.data.startedAt == request.time
+        && (exists(cfgPath())
+            ? (get(cfgPath()).data.trialEnabled == true && request.resource.data.minutes == get(cfgPath()).data.trialMinutes)
+            : request.resource.data.minutes == 20);
+      allow update: if false;
+      allow delete: if isOwner();
+    }
+
+    match /payments/{id} {
+      allow read: if isOwner() || (signedIn() && resource.data.uid == request.auth.uid);
+      allow create: if signedIn()
+        && request.resource.data.keys().hasOnly(['uid','email','tier','reference','note','status','createdAt'])
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.email == request.auth.token.email
+        && request.resource.data.status == 'pending'
+        && request.resource.data.tier in ['VIP','VIP_PLUS','CIP','ULTRA_PRO_MAX']
+        && request.resource.data.reference.size() >= 3 && request.resource.data.reference.size() <= 100
+        && request.resource.data.createdAt == request.time;
+      allow update, delete: if isOwner();
+    }
+
+    match /activity/{id} { allow read, write: if isOwner(); }
+    match /{document=**} { allow read, write: if false; }
+  }
+}
