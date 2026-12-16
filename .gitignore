@@ -7,3 +7,6 @@ app/google-services.json
 functions/.env*
 functions/node_modules/
 .firebase/
+*.jks
+*.b64
+google-services.json
